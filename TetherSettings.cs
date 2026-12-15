@@ -4,7 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
 
-internal sealed class SettingsForm : Form
+internal sealed class SettingsForm : ReusableDialog
 {
     private const int MaxScreenMinutes = 240;
     private const int DefaultScreenBattery = 5;
@@ -151,6 +151,13 @@ internal sealed class SettingsForm : Form
         grid.Controls.Add(cancel, 2, 0);
         grid.Controls.Add(save, 3, 0);
         return grid;
+    }
+
+    // 다시 쓰는 창이라 열 때마다 지금 값을 다시 읽고 지난 오류 문구를 지운다.
+    public void Reset()
+    {
+        error.Visible = false;
+        LoadValues();
     }
 
     private void LoadValues()

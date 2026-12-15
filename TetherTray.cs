@@ -8,152 +8,99 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-internal enum TrayGlyph { Open, Run, Stop }
-
-// 흰 배경, 칸을 나누는 구분선, 직접 그린 아이콘. 마우스를 올리면 둥근 회색으로 강조한다.
-internal sealed class TrayMenuRenderer : ToolStripProfessionalRenderer
-{
-    private const int HighlightRadius = 6;
-    private const int GlyphSize = 16;
-    private const int GlyphGap = 10;
-    private const int LabelWidth = 46;
-    private readonly Palette palette;
-
-    public TrayMenuRenderer(Palette palette) { this.palette = palette; }
-
-    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
-    {
-        e.Graphics.Clear(Color.White);
-    }
-
-    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { }
-
-    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
-    {
-        if (!e.Item.Selected || !e.Item.Enabled) return;
-        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        var area = new Rectangle(0, 0, e.Item.Width - 1, e.Item.Height - 1);
-        using (var path = Shapes.Rounded(area, Ui.S(HighlightRadius)))
-        using (var brush = new SolidBrush(palette.Background)) e.Graphics.FillPath(brush, path);
-    }
-
-    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
-    {
-        // 단축키 표시용으로 빈 글자 호출이 한 번 더 온다.
-        if (string.IsNullOrEmpty(e.Text)) return;
-        int size = Ui.S(GlyphSize);
-        int gap = Ui.S(GlyphGap);
-        // 줄마다 재지 않고 같은 폭으로 계산해야 위아래 줄의 시작 위치가 일치한다.
-        int left = (e.Item.Width - size - gap - Ui.S(LabelWidth)) / 2;
-        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        DrawGlyph(e.Graphics, (TrayGlyph)e.Item.Tag, new Rectangle(left, (e.Item.Height - size) / 2, size, size));
-        int textLeft = left + size + gap;
-        var area = new Rectangle(textLeft, 0, e.Item.Width - textLeft, e.Item.Height);
-        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, area, palette.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-    }
-
-    private void DrawGlyph(Graphics graphics, TrayGlyph glyph, Rectangle area)
-    {
-        if (glyph == TrayGlyph.Open) DrawWindowGlyph(graphics, area);
-        else if (glyph == TrayGlyph.Run) DrawRunGlyph(graphics, area);
-        else DrawStopGlyph(graphics, area);
-    }
-
-    private void DrawWindowGlyph(Graphics graphics, Rectangle area)
-    {
-        // 선 두께의 절반만큼 안쪽에 그려야 채운 아이콘과 바깥 크기가 같아진다.
-        area.Inflate(-Ui.S(1), -Ui.S(1));
-        using (var pen = new Pen(palette.Link, Ui.S(2)))
-        using (var path = Shapes.Rounded(area, Ui.S(3)))
-        {
-            graphics.DrawPath(pen, path);
-            int bar = area.Top + area.Height / 3;
-            graphics.DrawLine(pen, area.Left, bar, area.Right, bar);
-        }
-    }
-
-    private void DrawRunGlyph(Graphics graphics, Rectangle area)
-    {
-        using (var brush = new SolidBrush(palette.Primary))
-        {
-            graphics.FillPolygon(brush, new[]
-            {
-                new Point(area.Left, area.Top),
-                new Point(area.Right, area.Top + area.Height / 2),
-                new Point(area.Left, area.Bottom)
-            });
-        }
-    }
-
-    private void DrawStopGlyph(Graphics graphics, Rectangle area)
-    {
-        using (var brush = new SolidBrush(palette.Bad))
-        using (var path = Shapes.Rounded(area, Ui.S(3))) graphics.FillPath(brush, path);
-    }
-
-    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
-    {
-        int middle = e.Item.Height / 2;
-        using (var pen = new Pen(palette.Divider)) e.Graphics.DrawLine(pen, 0, middle, e.Item.Width, middle);
-    }
-}
-
+// 왼쪽 클릭은 제어 창을 열고, 오른쪽 클릭은 바로 활성화와 비활성화를 바꾼다.
+// 제어 창은 이 프로그램 안에 미리 만들어 두고 보여 주기만 해서 누르자마자 뜬다.
+// 새 프로그램을 띄워 창을 만들면 1초 넘게 걸린다.
 internal sealed class TrayContext : ApplicationContext
 {
     private const int RefreshMs = 2000;
     private const int MaxTipLength = 63;
-    private const int ItemWidth = 104;
-    private const int ItemHeight = 38;
-    private const int MenuExtraHeight = 5;
+    private const string ClickHint = "\n왼쪽: 창 열기 · 오른쪽: 켜기/끄기";
+    // 로그인 직후를 피해 조금 뒤에 창을 미리 만든다.
+    private const int PrepareDelayMs = 3000;
+    private const int DialogPrepareGapMs = 300;
     internal const string ControlFileName = "Tether.exe";
+    internal const string ShowSignalName = @"Local\TetherShowControl";
 
     private readonly NetworkMonitor monitor;
     private readonly NotifyIcon notifyIcon = new NotifyIcon();
-    private readonly ContextMenuStrip menu;
-    private readonly ToolStripMenuItem toggleItem = new ToolStripMenuItem();
-    private readonly ToolStripMenuItem openItem = new ToolStripMenuItem("열기") { Tag = TrayGlyph.Open };
     private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = RefreshMs };
     private readonly Icon runningIcon;
     private readonly Icon stoppedIcon;
+    // 다른 스레드에서 온 창 띄우기 요청을 화면 스레드로 넘기는 데 쓴다.
+    private readonly Control invoker = new Control();
+    private readonly EventWaitHandle showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignalName);
+    private RegisteredWaitHandle showWait;
+    private ControlForm control;
+    private readonly TrayToast toast = new TrayToast();
 
     public TrayContext(NetworkMonitor monitor)
     {
         this.monitor = monitor;
-        runningIcon = WithBadge(Color.FromArgb(0x4A, 0xDE, 0x80));
+        runningIcon = WithBadge(Palette.Signal);
         stoppedIcon = WithBadge(Palette.Slate);
-        menu = CreateMenu(openItem, toggleItem);
-        toggleItem.Click += (sender, e) => Toggle();
-        openItem.Click += (sender, e) => OpenControl();
-        notifyIcon.ContextMenuStrip = menu;
-        notifyIcon.MouseClick += (sender, e) => { if (e.Button == MouseButtons.Left) menu.Show(Cursor.Position); };
-        notifyIcon.DoubleClick += (sender, e) => OpenControl();
+        invoker.CreateControl();
+        // 처음 누를 때도 바로 뜨도록 알림 창을 미리 만들어 둔다.
+        GC.KeepAlive(toast.Handle);
+        notifyIcon.MouseClick += OnTrayClick;
         timer.Tick += (sender, e) => RefreshTray();
         RefreshTray();
         notifyIcon.Visible = true;
         timer.Start();
+        showWait = ThreadPool.RegisterWaitForSingleObject(showSignal, (state, timedOut) => RequestOpen(), null, Timeout.Infinite, false);
+        SchedulePrepare();
     }
 
-    internal static ContextMenuStrip CreateMenu(ToolStripMenuItem open, ToolStripMenuItem toggle)
+    // 종료 중에 요청이 오면 화면 스레드가 이미 없으므로 무시한다.
+    private void RequestOpen()
     {
-        var strip = new ContextMenuStrip
+        try { invoker.BeginInvoke((Action)OpenControl); }
+        catch (InvalidOperationException) { }
+    }
+
+    private void OnControlChanged()
+    {
+        monitor.Wake();
+        RefreshTray();
+    }
+
+    private void SchedulePrepare()
+    {
+        var once = new System.Windows.Forms.Timer { Interval = PrepareDelayMs };
+        once.Tick += (sender, e) =>
         {
-            Font = new Font(Ui.FontName, 9.5f),
-            ShowImageMargin = false,
-            ShowCheckMargin = false,
-            Padding = Ui.Pad(4, 4, 4, 4),
-            Renderer = new TrayMenuRenderer(Palette.Default),
-            BackColor = Color.White
+            once.Dispose();
+            PrepareControl();
+            SchedulePrepareDialogs();
         };
-        strip.Items.AddRange(new ToolStripItem[] { open, new ToolStripSeparator(), toggle });
-        foreach (ToolStripMenuItem item in new[] { open, toggle })
+        once.Start();
+    }
+
+    // 설정 같은 대화 상자도 하나씩 사이를 두고 미리 만든다. 그 사이에 오는 클릭은 바로 처리된다.
+    private void SchedulePrepareDialogs()
+    {
+        var step = new System.Windows.Forms.Timer { Interval = DialogPrepareGapMs };
+        step.Tick += (sender, e) =>
         {
-            item.AutoSize = false;
-            item.Size = new Size(Ui.S(ItemWidth), Ui.S(ItemHeight));
-        }
-        strip.AutoSize = false;
-        strip.Size = new Size(Ui.S(ItemWidth), Ui.S(ItemHeight) * 2 + Ui.S(MenuExtraHeight));
-        strip.HandleCreated += (sender, e) => Ui.RoundCorners(strip);
-        return strip;
+            bool more = control != null && !control.IsDisposed && control.PrepareNextDialog();
+            if (!more) step.Dispose();
+        };
+        step.Start();
+    }
+
+    // 창과 그 안의 컨트롤을 모두 만들어 둔다. 보이지 않으므로 화면에는 나타나지 않는다.
+    private ControlForm PrepareControl()
+    {
+        if (control != null && !control.IsDisposed) return control;
+        control = new ControlForm(true) { StateChanged = OnControlChanged };
+        control.Prepare();
+        return control;
+    }
+
+    private void OnTrayClick(object sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left) OpenControl();
+        else if (e.Button == MouseButtons.Right) Toggle();
     }
 
     // 아이콘 오른쪽 아래에 상태 점을 찍어 실행과 중지를 구분한다.
@@ -182,12 +129,17 @@ internal sealed class TrayContext : ApplicationContext
             FinishRemoval();
             return;
         }
-        bool stopped = Paused.IsOn;
-        string tip = "Tether: " + monitor.Status;
-        toggleItem.Text = stopped ? "활성화" : "비활성화";
-        toggleItem.Tag = stopped ? TrayGlyph.Run : TrayGlyph.Stop;
-        notifyIcon.Icon = stopped ? stoppedIcon : runningIcon;
-        notifyIcon.Text = tip.Length > MaxTipLength ? tip.Substring(0, MaxTipLength) : tip;
+        notifyIcon.Icon = Paused.IsOn ? stoppedIcon : runningIcon;
+        SetTip(monitor.Status);
+    }
+
+    // 오른쪽 클릭으로 켜고 끈다는 것을 모를 수 있어 툴팁에 조작법을 함께 적는다. 길이 제한(63자)을 넘으면 상태만 쓴다.
+    private void SetTip(string status)
+    {
+        string tip = "Tether: " + status;
+        string withHint = tip + ClickHint;
+        if (withHint.Length <= MaxTipLength) notifyIcon.Text = withHint;
+        else notifyIcon.Text = tip.Length > MaxTipLength ? tip.Substring(0, MaxTipLength) : tip;
     }
 
     // 뚜껑 설정을 되돌리지 못하면 다음 갱신 때 다시 시도한다.
@@ -206,28 +158,227 @@ internal sealed class TrayContext : ApplicationContext
             Paused.Set(!Paused.IsOn);
             monitor.Wake();
         }
-        catch (IOException error) { Log.Write("상태 변경 실패: " + error.Message); }
-        catch (UnauthorizedAccessException error) { Log.Write("상태 변경 실패: " + error.Message); }
-        RefreshTray();
-    }
-
-    private static void OpenControl()
-    {
-        string path = Path.Combine(Log.Dir, ControlFileName);
-        if (!File.Exists(path))
+        catch (Exception error)
         {
-            Log.Write("제어 창 파일을 찾지 못했습니다");
+            if (!(error is IOException) && !(error is UnauthorizedAccessException)) throw;
+            Log.Write("상태 변경 실패: " + error.Message);
+            toast.Pop(Palette.SignalSearching, "Tether 변경 실패", Cursor.Position);
             return;
         }
-        using (Process.Start(path)) { }
+        RefreshTray();
+        // 감시 상태 문구는 조금 뒤에 바뀌므로, 바꾼 결과를 먼저 보여 준다.
+        bool stopped = Paused.IsOn;
+        SetTip(stopped ? "비활성화" : "활성화");
+        ShowToggleToast(stopped);
+    }
+
+    // 오른쪽 클릭 한 번으로 바뀌어 모르고 지나치기 쉬우므로 바뀐 상태만 짧게 보여 준다.
+    private void ShowToggleToast(bool stopped)
+    {
+        if (stopped) toast.Pop(Palette.Slate, "Tether 비활성화", Cursor.Position);
+        else toast.Pop(Palette.Signal, "Tether 활성화", Cursor.Position);
+    }
+
+    private void OpenControl()
+    {
+        if (ControlProgram.BringStandaloneToFront()) return;
+        ControlForm form = PrepareControl();
+        if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
+        KeepOnScreen(form);
+        form.Show();
+        TopDialog(form).Activate();
+    }
+
+    // 모니터를 뺀 뒤에는 예전 위치가 화면 밖일 수 있어 지금 마우스가 있는 화면 가운데로 옮긴다.
+    private static void KeepOnScreen(Form form)
+    {
+        if (Screen.AllScreens.Any(screen => screen.WorkingArea.IntersectsWith(form.Bounds))) return;
+        Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
+        form.Location = new Point(area.Left + (area.Width - form.Width) / 2, area.Top + (area.Height - form.Height) / 2);
+    }
+
+    // 창에서 처리하지 못한 오류로 감시까지 꺼지지 않게, 기록을 남기고 창에 알린다.
+    public void ReportUiError(Exception error)
+    {
+        Log.Write("화면 오류: " + error.GetType().Name + " " + error.Message);
+        if (control != null && !control.IsDisposed && control.Visible) control.ReportError("작업을 끝내지 못했어요: " + error.Message);
+    }
+
+    // 설정 같은 대화 상자가 열려 있으면 그 창을 앞으로 가져온다.
+    private static Form TopDialog(Form form)
+    {
+        Form dialog = form.OwnedForms.LastOrDefault(owned => owned.Visible);
+        return dialog == null ? form : TopDialog(dialog);
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            timer.Dispose();
+            if (showWait != null) showWait.Unregister(null);
+            showSignal.Dispose();
+            if (control != null) control.Dispose();
+            toast.Dispose();
+            invoker.Dispose();
             notifyIcon.Visible = false;
             notifyIcon.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+// 트레이 위에 잠깐 떴다 사라지는 한 줄 알림. Windows 알림은 크고 트레이를 가려서 직접 그린다.
+// 작업 표시줄 바로 바깥에 띄우고, 누르거나 시간이 지나면 사라진다. 다른 창의 입력을 빼앗지 않는다.
+internal sealed class TrayToast : Form
+{
+    private const int ShowMs = 2200;
+    private const int Gap = 10;
+    private const int OverflowGap = 8;
+    private const int Windows11OverflowInset = 14;
+    private const int ExtendedFrameBounds = 9;
+    private const int Height96 = 34;
+    private const int PadX = 14;
+    private const int DotSize = 8;
+    private const int DotGap = 8;
+    private const int ToolWindowStyle = 0x80;
+    private const int NoActivateStyle = 0x08000000;
+    private const int TopMostStyle = 0x8;
+    private static readonly Color Back = Palette.Ink;
+    private static readonly IntPtr TopMostWindow = new IntPtr(-1);
+    private const uint NoMoveSizeActivate = 0x0001 | 0x0002 | 0x0010 | 0x0040;
+
+    private static readonly string[] OverflowClasses = { "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow" };
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct WindowRect { public int Left, Top, Right, Bottom; }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, EntryPoint = "FindWindowW")]
+    private static extern IntPtr FindWindow(string className, IntPtr title);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out WindowRect rect, int size);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+
+    private readonly Font textFont = new Font(Ui.FontName, 9.5f, FontStyle.Bold);
+    private readonly System.Windows.Forms.Timer hideTimer = new System.Windows.Forms.Timer { Interval = ShowMs };
+    private Color dot;
+    private string text = "";
+
+    public TrayToast()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        BackColor = Back;
+        DoubleBuffered = true;
+        AutoScaleMode = AutoScaleMode.None;
+        hideTimer.Tick += (sender, e) => { hideTimer.Stop(); Hide(); };
+        Click += (sender, e) => Hide();
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams parameters = base.CreateParams;
+            parameters.ExStyle |= ToolWindowStyle | NoActivateStyle | TopMostStyle;
+            return parameters;
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Ui.RoundCorners(this);
+    }
+
+    // anchor: 누른 트레이 아이콘의 위치. 작업 표시줄이 어느 쪽에 있든 그 바로 바깥에 띄운다.
+    public void Pop(Color dotColor, string message, Point anchor)
+    {
+        dot = dotColor;
+        text = message;
+        int width = Ui.S(PadX * 2 + DotSize + DotGap) + TextRenderer.MeasureText(text, textFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+        Size = new Size(width, Ui.S(Height96));
+        Location = PlaceNear(anchor, Size);
+        Invalidate();
+        if (!Visible) Show();
+        // 그 사이 트레이 창이 맨 앞을 차지했을 수 있어 띄울 때마다 다시 맨 앞으로 올린다.
+        SetWindowPos(Handle, TopMostWindow, 0, 0, 0, 0, NoMoveSizeActivate);
+        hideTimer.Stop();
+        hideTimer.Start();
+    }
+
+    // 트레이 아이콘이 숨김 영역("^")에 있으면 그 작은 창이 아이콘 근처를 덮는다.
+    // 숨김 영역 창이 열려 있으면 그 위에 겹치지 않게, 없으면 볼륨 표시처럼 화면 가운데 작업 표시줄 바로 바깥에 띄운다.
+    private static Point PlaceNear(Point anchor, Size size)
+    {
+        Screen screen = Screen.FromPoint(anchor);
+        Rectangle area = screen.WorkingArea;
+        int gap = Ui.S(Gap);
+        Rectangle overflow = OpenOverflowBounds();
+        if (!overflow.IsEmpty && overflow.Top - size.Height - Ui.S(OverflowGap) >= area.Top)
+        {
+            int left = overflow.Left + (overflow.Width - size.Width) / 2;
+            left = Math.Max(area.Left + gap, Math.Min(left, area.Right - size.Width - gap));
+            return new Point(left, overflow.Top - size.Height - Ui.S(OverflowGap));
+        }
+        Rectangle bounds = screen.Bounds;
+        int x = area.Left + (area.Width - size.Width) / 2;
+        bool taskbarOnTop = area.Top > bounds.Top && area.Bottom == bounds.Bottom;
+        int y = taskbarOnTop ? area.Top + gap : area.Bottom - size.Height - gap;
+        return new Point(x, y);
+    }
+
+    // Windows 11은 TopLevelWindowForOverflowXamlIsland, Windows 10은 NotifyIconOverflowWindow가 숨김 영역 창이다.
+    private static Rectangle OpenOverflowBounds()
+    {
+        foreach (string className in OverflowClasses)
+        {
+            IntPtr window = FindWindow(className, IntPtr.Zero);
+            if (window == IntPtr.Zero || !IsWindowVisible(window)) continue;
+            // 창 크기에는 보이지 않는 그림자 여백이 들어 있어, 눈에 보이는 테두리를 먼저 쓴다.
+            WindowRect rect;
+            bool visibleFrame = DwmGetWindowAttribute(window, ExtendedFrameBounds, out rect, System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowRect))) == 0;
+            if (!visibleFrame && !GetWindowRect(window, out rect)) continue;
+            if (rect.Right <= rect.Left) continue;
+            // Windows 11 숨김 영역 창은 테두리 정보에도 투명한 여백이 들어 있어 그만큼 안쪽을 실제 창으로 본다.
+            int inset = className == OverflowClasses[0] ? Ui.S(Windows11OverflowInset) : 0;
+            return Rectangle.FromLTRB(rect.Left + inset, rect.Top + inset, rect.Right - inset, rect.Bottom - inset);
+        }
+        return Rectangle.Empty;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics graphics = e.Graphics;
+        graphics.Clear(Back);
+        graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        int left = Ui.S(PadX);
+        int dotSize = Ui.S(DotSize);
+        using (var brush = new SolidBrush(dot)) graphics.FillEllipse(brush, left, (Height - dotSize) / 2, dotSize, dotSize);
+        left += dotSize + Ui.S(DotGap);
+        const TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+        TextRenderer.DrawText(graphics, text, textFont, new Rectangle(left, 0, Width - left, Height), Color.White, flags);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            hideTimer.Dispose();
+            textFont.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -325,12 +476,20 @@ internal static class Service
         {
             if (!isFirstInstance) return;
             Log.Write("Tether 실행");
-            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+            // 제어 창도 이 프로그램 안에서 열리므로 따로 실행할 때와 같은 화면 스타일을 쓴다.
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            // 화면 스레드의 오류는 창에 알리고 계속 돈다. 감시 스레드의 오류는 그대로 뚜껑을 복원하고 끝낸다.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             AppDomain.CurrentDomain.UnhandledException += (sender, e) => RestoreLid("오류로 종료");
             var monitor = new NetworkMonitor();
             SystemEvents.SessionEnding += (sender, e) => RestoreForSessionEnd(monitor);
             new Thread(monitor.Run) { IsBackground = true }.Start();
-            Application.Run(new TrayContext(monitor));
+            using (var tray = new TrayContext(monitor))
+            {
+                Application.ThreadException += (sender, e) => tray.ReportUiError(e.Exception);
+                Application.Run(tray);
+            }
         }
     }
 }

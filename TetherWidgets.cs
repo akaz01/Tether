@@ -29,6 +29,16 @@ internal static class Shapes
     }
 }
 
+// 다시 쓰는 대화 상자. ShowDialog는 닫을 때 창 안쪽을 없애서 다음에 열 때 0.4초쯤 다시 만들게 된다.
+// 정말로 버릴 때와 Windows Forms가 창을 새로 만들 때만 없애고, 그냥 닫을 때는 숨긴 채로 남겨 바로 다시 연다.
+internal class ReusableDialog : Form
+{
+    protected override void DestroyHandle()
+    {
+        if (Disposing || IsDisposed || RecreatingHandle) base.DestroyHandle();
+    }
+}
+
 internal enum MascotMood { Ready, Awake, Searching, Off }
 
 // 앱 아이콘의 캐릭터. 표정으로 현재 상태를 보여 주고, 같은 내용을 글자로도 함께 표시한다.
@@ -37,11 +47,11 @@ internal sealed class Mascot : Control
     private const float SignalWidth = 5f;
     private MascotMood mood;
 
-    public Mascot(Palette palette)
+    public Mascot(Palette palette, int size)
     {
         DoubleBuffered = true;
         BackColor = palette.Card;
-        Size = new Size(Ui.S(92), Ui.S(92));
+        Size = new Size(Ui.S(size), Ui.S(size));
         AccessibleRole = AccessibleRole.Graphic;
         AccessibleName = "Tether 캐릭터";
     }
@@ -127,20 +137,28 @@ internal sealed class Mascot : Control
 // 켜고 끄는 스위치. 표준 체크 상자라 키보드와 보조 기술 동작은 그대로다.
 internal sealed class RoundCheck : CheckBox
 {
-    private const int TrackWidth = 46;
-    private const int TrackHeight = 28;
     private const int TextGap = 12;
+    private const int CompactTextGap = 8;
     private readonly Palette palette;
+    private readonly int trackWidth;
+    private readonly int trackHeight;
 
-    public RoundCheck(Palette palette, string text)
+    public RoundCheck(Palette palette, string text) : this(palette, text, false) { }
+
+    // compact: 제어 창처럼 좁은 곳에 쓰는 작은 스위치.
+    public RoundCheck(Palette palette, string text, bool compact)
     {
         this.palette = palette;
+        trackWidth = compact ? 38 : 46;
+        trackHeight = compact ? 22 : 28;
         Text = text;
         AutoSize = false;
         Cursor = Cursors.Hand;
         Margin = Padding.Empty;
-        int textWidth = text.Length == 0 ? 0 : Ui.S(TextGap) + TextRenderer.MeasureText(text, new Font(Ui.FontName, 10f)).Width;
-        Size = new Size(Ui.S(TrackWidth) + Ui.S(4) + textWidth, Ui.S(TrackHeight) + Ui.S(6));
+        Font = new Font(Ui.FontName, compact ? 9f : 10f);
+        int gap = compact ? CompactTextGap : TextGap;
+        int textWidth = text.Length == 0 ? 0 : Ui.S(gap) + TextRenderer.MeasureText(text, Font).Width;
+        Size = new Size(Ui.S(trackWidth) + Ui.S(4) + textWidth, Ui.S(trackHeight) + Ui.S(6));
     }
 
     protected override void OnEnter(EventArgs e) { base.OnEnter(e); Invalidate(); }
@@ -151,7 +169,7 @@ internal sealed class RoundCheck : CheckBox
         Graphics graphics = e.Graphics;
         graphics.Clear(Parent != null ? Parent.BackColor : BackColor);
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        var track = new Rectangle(Width - Ui.S(TrackWidth) - Ui.S(2), (Height - Ui.S(TrackHeight)) / 2, Ui.S(TrackWidth), Ui.S(TrackHeight));
+        var track = new Rectangle(Width - Ui.S(trackWidth) - Ui.S(2), (Height - Ui.S(trackHeight)) / 2, Ui.S(trackWidth), Ui.S(trackHeight));
         using (GraphicsPath path = Shapes.Rounded(track, track.Height / 2))
         {
             using (var brush = new SolidBrush(Checked ? palette.SwitchOn : palette.SwitchOff)) graphics.FillPath(brush, path);
@@ -342,18 +360,26 @@ internal sealed class ActionButton : Button
     }
 }
 
-// 네트워크 한 줄: 순위, 이름과 상태, 순서 버튼, 빼기 버튼.
+// 네트워크 한 줄: 순위 배지, 이름, 상태, 순서 버튼, 빼기 버튼.
+// 이름이 길면 말줄임표로 줄이고, 마우스를 올리면 전체 이름이 보인다.
 internal sealed class NetworkRow : TableLayoutPanel
 {
-    private const int RankWidth = 58;
-    private const int ArrowWidth = 34;
-    private const int RowHeight = 60;
+    private const int RankWidth = 28;
+    private const int BadgeSize = 20;
+    private const int StatusWidth = 72;
+    private const int ButtonSize = 28;
+    private const int RowHeight = 36;
+
+    // 줄을 지웠다 만들 때마다 글꼴이 쌓이지 않게 모든 줄이 같이 쓴다.
+    private static readonly Font BadgeFont = new Font(Ui.FontName, 9f, FontStyle.Bold);
+    private static readonly Font SmallFont = new Font(Ui.FontName, 9f);
 
     private readonly Palette palette;
     private bool showDivider;
-    private readonly Label rank = new Label { AutoSize = true, Anchor = AnchorStyles.Left, Margin = Padding.Empty };
-    private readonly Label name = new Label { AutoSize = true, Margin = Padding.Empty };
-    private readonly Label status = new Label { AutoSize = true, Margin = Padding.Empty };
+    private int order;
+    private readonly EllipsisLabel name = new EllipsisLabel { Dock = DockStyle.Fill, Margin = new Padding(Ui.S(4), 0, Ui.S(4), 0) };
+    private readonly ToolTip nameTip = new ToolTip();
+    private readonly Label status = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty };
     private readonly ActionButton up;
     private readonly ActionButton down;
     private readonly ActionButton remove;
@@ -366,32 +392,27 @@ internal sealed class NetworkRow : TableLayoutPanel
         Dock = DockStyle.Top;
         Height = Ui.S(RowHeight);
         Margin = Padding.Empty;
+        // 맨 아래 한 줄을 비워 둬야 이름 칸이 구분선을 덮지 않는다.
+        Padding = new Padding(0, 0, 0, 1);
         BackColor = palette.Card;
-        ColumnCount = 5;
+        ColumnCount = 6;
         RowCount = 1;
         ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Ui.S(RankWidth)));
         ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Ui.S(ArrowWidth)));
-        ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Ui.S(ArrowWidth)));
-        ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Ui.S(ArrowWidth)));
+        ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Ui.S(StatusWidth)));
+        for (int i = 0; i < 3; i++) ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Ui.S(ButtonSize)));
         RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         up = SmallButton("▲", "순위 올리기", palette.Link);
         down = SmallButton("▼", "순위 내리기", palette.Link);
         remove = SmallButton("✕", "목록에서 빼기", palette.Muted);
-        rank.Font = new Font(Ui.FontName, 10f, FontStyle.Bold);
-        rank.ForeColor = palette.Good;
         name.ForeColor = palette.Text;
-        status.Font = new Font(Ui.FontName, 9f);
-        status.Margin = new Padding(0, Ui.S(1), 0, 0);
-        var text = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = palette.Card, Anchor = AnchorStyles.Left, Margin = Padding.Empty };
-        text.Controls.Add(name);
-        text.Controls.Add(status);
-        Controls.Add(rank, 0, 0);
-        Controls.Add(text, 1, 0);
-        Controls.Add(up, 2, 0);
-        Controls.Add(down, 3, 0);
-        Controls.Add(remove, 4, 0);
+        status.Font = SmallFont;
+        Controls.Add(name, 1, 0);
+        Controls.Add(status, 2, 0);
+        Controls.Add(up, 3, 0);
+        Controls.Add(down, 4, 0);
+        Controls.Add(remove, 5, 0);
 
         remove.Click += (sender, e) => onRemove(this);
         up.Click += (sender, e) => onMove(this, -1);
@@ -400,34 +421,67 @@ internal sealed class NetworkRow : TableLayoutPanel
 
     private ActionButton SmallButton(string text, string accessibleName, Color color)
     {
-        return new ActionButton(palette.Ring, ArrowWidth, 32)
+        return new ActionButton(palette.Ring, ButtonSize, ButtonSize)
         {
             Text = text,
             AccessibleName = accessibleName,
-            Font = new Font(Ui.FontName, 8f),
+            Font = SmallFont,
             BackColor = palette.Card,
             ForeColor = color,
             Anchor = AnchorStyles.None
         };
     }
 
+    // 순위는 초록 원 안의 숫자로 그린다.
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
+        Graphics graphics = e.Graphics;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        int size = Ui.S(BadgeSize);
+        var badge = new Rectangle((Ui.S(RankWidth) - size) / 2, (Height - size) / 2, size, size);
+        using (var brush = new SolidBrush(palette.Good)) graphics.FillEllipse(brush, badge);
+        TextRenderer.DrawText(graphics, (order + 1).ToString(), BadgeFont, badge, palette.OnPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         if (!showDivider) return;
-        using (var pen = new Pen(palette.Divider)) e.Graphics.DrawLine(pen, Ui.S(RankWidth), Height - 1, Width, Height - 1);
+        using (var pen = new Pen(palette.Divider)) graphics.DrawLine(pen, Ui.S(RankWidth), Height - 1, Width, Height - 1);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) nameTip.Dispose();
+        base.Dispose(disposing);
     }
 
     public void Bind(string networkName, int order, int count, VisibleNetwork network, bool hasRowBelow)
     {
         NetworkName = networkName;
+        this.order = order;
         showDivider = hasRowBelow;
         Invalidate();
-        rank.Text = (order + 1) + "순위";
+        // 숫자 배지는 그림이라 화면 낭독기에는 순위를 이름과 버튼에 붙여 알려 준다.
+        string label = (order + 1) + "순위 " + networkName;
+        AccessibleName = label;
+        name.AccessibleName = label;
+        up.AccessibleName = networkName + " 순위 올리기";
+        down.AccessibleName = networkName + " 순위 내리기";
+        remove.AccessibleName = networkName + " 목록에서 빼기";
         name.Text = networkName;
+        nameTip.SetToolTip(name, networkName);
         status.Text = network == null ? "안 보임" : network.Connected ? "● 연결됨" : "주변에 있음";
         status.ForeColor = network != null && network.Connected ? palette.Good : palette.Muted;
         up.Visible = order > 0;
         down.Visible = order < count - 1;
+    }
+}
+
+// 한 줄로만 쓰고 넘치면 끝을 말줄임표로 줄이는 글자 칸. 기본 Label은 잘린 글자를 두 줄로 계산해 위로 뜬다.
+internal sealed class EllipsisLabel : Label
+{
+    private const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
+        | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor, Flags);
     }
 }

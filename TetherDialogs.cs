@@ -5,14 +5,16 @@ using System.IO;
 using System.Linq;
 using System.Windows.Forms;
 
-internal sealed class AddNetworkForm : Form
+internal sealed class AddNetworkForm : ReusableDialog
 {
     private const int RowHeight = 46;
     private const int RescanWaitMs = 4000;
     private const string RefreshText = "새로고침";
 
     private readonly Palette palette;
-    private readonly string[] selected;
+    private string[] selected;
+    private string[] saved = new string[0];
+    private string[] shownNames = new string[0];
     private readonly ListBox list = new ListBox
     {
         Dock = DockStyle.Fill,
@@ -51,7 +53,9 @@ internal sealed class AddNetworkForm : Form
         cancel.Click += (sender, e) => Close();
         CancelButton = cancel;
         rescanTimer.Tick += (sender, e) => FinishRescan();
-        FormClosed += (sender, e) => rescanTimer.Dispose();
+        FormClosed += (sender, e) => StopRescan();
+        // 와이파이 목록 읽기는 0.1초쯤 걸려 창을 먼저 띄우고 바로 뒤에 채운다.
+        VisibleChanged += (sender, e) => { if (Visible && IsHandleCreated) BeginInvoke((Action)LoadNetworks); };
         list.ItemHeight = Ui.S(RowHeight);
         list.BackColor = palette.Card;
         list.DrawItem += DrawNetwork;
@@ -93,17 +97,39 @@ internal sealed class AddNetworkForm : Form
         return root;
     }
 
+    // 다시 쓰는 창이라 열 때마다 고른 결과와 검색 상태를 지우고, 이미 등록한 네트워크를 지난 목록에서 바로 뺀다.
+    public void Reset(string[] current)
+    {
+        selected = current;
+        ChosenName = null;
+        StopRescan();
+        ShowNames();
+    }
+
     private void LoadNetworks()
     {
         visible = ReadVisible();
-        string[] names = ReadSaved().Where(Networks.IsSupported).Except(selected)
+        saved = ReadSaved();
+        ShowNames();
+    }
+
+    private void ShowNames()
+    {
+        string[] names = saved.Where(Networks.IsSupported).Except(selected)
             .OrderByDescending(name => visible.Any(network => network.Name == name))
             .ThenBy(name => name)
             .ToArray();
-        list.Items.Clear();
-        list.Items.AddRange(names.Cast<object>().ToArray());
         list.Visible = names.Length > 0;
         emptyLabel.Visible = names.Length == 0;
+        if (names.SequenceEqual(shownNames))
+        {
+            // 이름은 같아도 연결 상태가 바뀌었을 수 있어 다시 그린다.
+            list.Invalidate();
+            return;
+        }
+        shownNames = names;
+        list.Items.Clear();
+        list.Items.AddRange(names.Cast<object>().ToArray());
     }
 
     private static VisibleNetwork[] ReadVisible()
@@ -150,14 +176,25 @@ internal sealed class AddNetworkForm : Form
 
     private void FinishRescan()
     {
+        StopRescan();
+        LoadNetworks();
+    }
+
+    private void StopRescan()
+    {
         rescanTimer.Stop();
         refreshButton.Text = RefreshText;
         refreshButton.Enabled = true;
-        LoadNetworks();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) rescanTimer.Dispose();
+        base.Dispose(disposing);
     }
 }
 
-internal sealed class LogForm : Form
+internal sealed class LogForm : ReusableDialog
 {
     private const int MaxLines = 200;
     private const int RefreshMs = 2000;
@@ -199,8 +236,26 @@ internal sealed class LogForm : Form
         Controls.Add(root);
 
         timer.Tick += (sender, e) => RefreshLog();
-        Shown += (sender, e) => { RefreshLog(); timer.Start(); };
-        FormClosed += (sender, e) => timer.Dispose();
+        VisibleChanged += (sender, e) => OnVisibilityChanged();
+    }
+
+    // 보일 때만 기록을 읽는다. 창을 먼저 띄우고 바로 뒤에 내용을 채운다.
+    private void OnVisibilityChanged()
+    {
+        if (!Visible)
+        {
+            timer.Stop();
+            return;
+        }
+        if (IsHandleCreated) BeginInvoke((Action)RefreshLog);
+        else RefreshLog();
+        timer.Start();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) timer.Dispose();
+        base.Dispose(disposing);
     }
 
     protected override void OnHandleCreated(EventArgs e)

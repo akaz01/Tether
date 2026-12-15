@@ -36,6 +36,33 @@ internal static class Ui
         DwmSetWindowAttribute(control.Handle, CornerPreferenceAttribute, ref preference, sizeof(int));
     }
 
+    // 숨긴 창은 Windows Forms가 안쪽 컨트롤을 만들지 않아 내부 메서드를 직접 불러 모두 만든다.
+    public static void CreateAll(Control control)
+    {
+        var createControl = typeof(Control).GetMethod("CreateControl", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
+        if (createControl != null) createControl.Invoke(control, new object[] { true });
+        else control.CreateControl();
+    }
+
+    // 화면 밖에서 한 번 그려 두면 처음 보여 줄 때 그리기 준비 시간이 없다.
+    public static void PaintOnce(Control control)
+    {
+        using (var bitmap = new Bitmap(Math.Max(1, control.Width), Math.Max(1, control.Height)))
+            control.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+    }
+
+    // 다시 쓰는 대화 상자는 처음 위치를 기억하므로 열 때마다 부모 창 가운데로 옮긴다.
+    public static void CenterOn(Form dialog, Form owner)
+    {
+        Rectangle area = Screen.FromControl(owner).WorkingArea;
+        int left = owner.Left + (owner.Width - dialog.Width) / 2;
+        int top = owner.Top + (owner.Height - dialog.Height) / 2;
+        dialog.StartPosition = FormStartPosition.Manual;
+        dialog.Location = new Point(
+            Math.Max(area.Left, Math.Min(left, area.Right - dialog.Width)),
+            Math.Max(area.Top, Math.Min(top, area.Bottom - dialog.Height)));
+    }
+
     public static void StyleTitleBar(Form form, Palette palette)
     {
         int captionColor = ColorTranslator.ToWin32(palette.Background);
@@ -96,9 +123,14 @@ internal static class Watcher
         }
     }
 
+    // 트레이 프로그램 안에서 연 창도 설치본으로 본다. 그래야 원본 위치를 설치 폴더로 잘못 기억하지 않는다.
     private static bool IsInstalledCopy
     {
-        get { return string.Equals(Application.ExecutablePath, ControlPath, StringComparison.OrdinalIgnoreCase); }
+        get
+        {
+            return string.Equals(Application.ExecutablePath, ControlPath, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Application.ExecutablePath, ServicePath, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     // ZIP을 풀지 않고 실행하면 임시 폴더에서 돌아가고, 이 폴더는 ZIP 창을 닫으면 사라진다.
@@ -169,6 +201,39 @@ internal static class Watcher
         }
     }
 
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int processId);
+
+    private const int AnyProcess = -1;
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    // 사용자가 연 이 프로그램만 창을 앞으로 가져올 권한이 있어, 미리 만들어 둔 창의 주인에게만 넘겨준다.
+    // 프로세스 목록을 뒤지면 처음 한 번이 0.5초 넘게 걸려 창 제목으로 바로 찾는다.
+    // 아직 창을 만들기 전(시작 직후 몇 초)이라 못 찾으면 어느 프로그램이든 받을 수 있게 둔다.
+    private static void LetServiceComeForward()
+    {
+        IntPtr window = FindWindow(null, ControlProgram.WindowTitle);
+        uint processId = 0;
+        if (window != IntPtr.Zero) GetWindowThreadProcessId(window, out processId);
+        AllowSetForegroundWindow(processId != 0 ? (int)processId : AnyProcess);
+    }
+
+    // 같은 버전이 이미 돌고 있으면 그쪽에 미리 만들어 둔 창을 띄우게 한다. 새 창을 만드는 것보다 훨씬 빠르다.
+    // 버전이 다르면 업그레이드해야 하므로 넘기지 않는다.
+    public static bool TryShowInService()
+    {
+        if (!IsServiceAlive || IsTemporaryCopy || !IsSameBuild(ServicePath)) return false;
+        System.Threading.EventWaitHandle signal;
+        if (!System.Threading.EventWaitHandle.TryOpenExisting(TrayContext.ShowSignalName, out signal)) return false;
+        using (signal)
+        {
+            if (SourceProgram.NeedsUpdate) RememberSource();
+            LetServiceComeForward();
+            signal.Set();
+        }
+        return true;
+    }
+
     private static bool IsSameBuild(string path)
     {
         var current = new FileInfo(Application.ExecutablePath);
@@ -231,16 +296,18 @@ internal static class Watcher
 internal sealed class ControlForm : Form
 {
     private const int RefreshMs = 2000;
-    private const int ContentWidth = 480;
-    private const int SublineWidth = 336;
-    private const int SublineHeight = 24;
+    // 좁은 창: 기능은 그대로 두고 글자와 여백을 줄였다.
+    private const int ContentWidth = 340;
+    private const int SublineWidth = 248;
+    private const int SublineHeight = 18;
+    private const int MascotSize = 56;
     private const uint DoNothing = 0;
     private const string WarnMark = "▲ ";
 
     private readonly Palette palette = Palette.Default;
     private readonly Font smallFont = new Font(Ui.FontName, 9f);
     private readonly Font bodyFont = new Font(Ui.FontName, 10f);
-    private readonly Font headlineFont = new Font(Ui.FontName, 15f, FontStyle.Bold);
+    private readonly Font headlineFont = new Font(Ui.FontName, 12f, FontStyle.Bold);
 
     private readonly Mascot mascot;
     private readonly Label headline = new Label { AutoSize = true, Margin = Padding.Empty };
@@ -249,15 +316,26 @@ internal sealed class ControlForm : Form
     private readonly Label notice = new Label { AutoSize = true, Visible = false };
     private readonly RoundCheck autoStartBox;
     private readonly TableLayoutPanel rowHost = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Margin = Padding.Empty };
+    private RoundedCard networkCard;
     private readonly Timer timer = new Timer { Interval = RefreshMs };
     private readonly List<NetworkRow> rows = new List<NetworkRow>();
     private readonly ActionButton toggleButton;
     private readonly ActionButton addButton;
     private readonly ActionButton settingsButton;
     private readonly ActionButton helpButton;
+    private readonly bool hostedInTray;
+    private SettingsForm settingsDialog;
+    private AddNetworkForm addDialog;
+    private HelpForm helpDialog;
+    private LogForm logDialog;
+    private VisibleNetwork[] lastVisible = new VisibleNetwork[0];
 
-    public ControlForm()
+    public ControlForm() : this(false) { }
+
+    // hostedInTray: 트레이 프로그램 안에 미리 만들어 두는 창. 닫으면 숨기기만 하고 업그레이드는 하지 않는다.
+    public ControlForm(bool hostedInTray)
     {
+        this.hostedInTray = hostedInTray;
         AutoScaleMode = AutoScaleMode.None;
         Text = ControlProgram.WindowTitle;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -265,16 +343,19 @@ internal sealed class ControlForm : Form
         BackColor = palette.Background;
         ForeColor = palette.Text;
         FormBorderStyle = FormBorderStyle.FixedSingle;
+        // 크기가 고정이고 닫으면 트레이로 숨으므로 X만 둔다. 최소화가 있으면 흐린 최대화 버튼이 함께 보인다.
         MaximizeBox = false;
+        MinimizeBox = false;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
         StartPosition = FormStartPosition.CenterScreen;
         DoubleBuffered = true;
 
-        mascot = new Mascot(palette);
-        autoStartBox = new RoundCheck(palette, "자동 시작") { Anchor = AnchorStyles.Left };
-        toggleButton = new ActionButton(palette.Ring, 132, 50);
-        addButton = LinkButton("+ 네트워크 추가", palette.Card);
+        mascot = new Mascot(palette, MascotSize);
+        autoStartBox = new RoundCheck(palette, "자동 시작", true) { Anchor = AnchorStyles.Left };
+        toggleButton = new ActionButton(palette.Ring, 96, 32);
+        addButton = LinkButton("+ 추가", palette.Background);
+        addButton.AccessibleName = "네트워크 추가";
         settingsButton = LinkButton("설정", palette.Background);
         helpButton = LinkButton("도움말", palette.Background);
 
@@ -283,19 +364,123 @@ internal sealed class ControlForm : Form
         {
             Guarded(Watcher.IsRunning ? (Action)Watcher.Stop : StartWatcher);
             LoadAutoStart();
+            NotifyStateChanged();
         };
         addButton.Click += (sender, e) => OpenAddNetwork();
         settingsButton.Click += (sender, e) => OpenSettings();
         helpButton.Click += (sender, e) => OpenHelp();
         autoStartBox.Click += (sender, e) => ToggleAutoStart();
         timer.Tick += (sender, e) => RefreshStatus();
-        Load += (sender, e) => { Guarded(Watcher.UpgradeIfNeeded); Guarded(Watcher.RestoreIfServiceDead); LoadAutoStart(); timer.Start(); };
+        Load += (sender, e) => { if (!hostedInTray) { Guarded(Watcher.UpgradeIfNeeded); Guarded(Watcher.RestoreIfServiceDead); } };
+        VisibleChanged += (sender, e) => OnVisibilityChanged();
         Shown += (sender, e) => Activate();
+    }
+
+    // 보일 때만 갱신한다. 숨긴 창이 와이파이를 계속 읽으면 트레이 반응이 느려진다.
+    // 와이파이 목록 읽기는 0.1초쯤 걸려, 가벼운 상태만 먼저 맞추고 나머지는 창이 뜬 직후에 채운다.
+    private void OnVisibilityChanged()
+    {
+        if (Visible)
+        {
+            LoadAutoStart();
+            RefreshToggle();
+            if (IsHandleCreated) BeginInvoke((Action)RefreshStatus);
+            else RefreshStatus();
+            timer.Start();
+            return;
+        }
+        timer.Stop();
+        ShowNotice(null);
+    }
+
+    // 처리하지 못한 오류를 창 아래 알림 줄에 보여 준다.
+    public void ReportError(string message)
+    {
+        ShowNotice(message);
+    }
+
+    // 안쪽 컨트롤까지 모두 만들고 한 번 그려 둔다. 그래야 처음 보여 줄 때도 바로 뜬다.
+    public void Prepare()
+    {
+        Ui.CreateAll(this);
+        LoadAutoStart();
+        RefreshStatus();
+        Ui.PaintOnce(this);
+    }
+
+    // 대화 상자를 하나씩 미리 만든다. 한꺼번에 만들면 그동안 트레이가 멈춘다. 더 만들 것이 없으면 false.
+    public bool PrepareNextDialog()
+    {
+        Form next = settingsDialog == null ? (Form)GetSettings()
+            : addDialog == null ? (Form)GetAddDialog(Networks.Load())
+            : helpDialog == null ? (Form)GetHelp()
+            : logDialog == null ? (Form)GetLog()
+            : null;
+        if (next == null) return false;
+        Ui.CreateAll(next);
+        Ui.PaintOnce(next);
+        return true;
+    }
+
+    // 대화 상자는 닫아도 없애지 않고 다시 쓴다. 새로 만들면 열 때마다 0.2~0.5초가 걸린다.
+    private SettingsForm GetSettings()
+    {
+        if (settingsDialog == null) settingsDialog = new SettingsForm(palette, Icon, OpenLog);
+        return settingsDialog;
+    }
+
+    private AddNetworkForm GetAddDialog(string[] selected)
+    {
+        if (addDialog == null) addDialog = new AddNetworkForm(palette, Icon, selected);
+        return addDialog;
+    }
+
+    private HelpForm GetHelp()
+    {
+        if (helpDialog == null) helpDialog = new HelpForm(palette, Icon);
+        return helpDialog;
+    }
+
+    private LogForm GetLog()
+    {
+        if (logDialog == null) logDialog = new LogForm(palette, Icon);
+        return logDialog;
+    }
+
+    private static void ShowOver(Form dialog, Form owner)
+    {
+        Ui.CenterOn(dialog, owner);
+        dialog.ShowDialog(owner);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            foreach (Form dialog in new Form[] { settingsDialog, addDialog, helpDialog, logDialog })
+            {
+                if (dialog != null) dialog.Dispose();
+            }
+        }
+        base.Dispose(disposing);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // 작업 관리자의 작업 끝내기도 창만 닫으라는 뜻이라 숨긴다. 없애면 다음에 열 때 다시 1초쯤 걸린다.
+        bool closedByUser = e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.TaskManagerClosing;
+        if (hostedInTray && closedByUser)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        base.OnFormClosing(e);
     }
 
     private ActionButton LinkButton(string text, Color background)
     {
-        return new ActionButton(palette.Ring, 72, 40) { Text = text, BackColor = background, ForeColor = palette.Link };
+        return new ActionButton(palette.Ring, 44, 28) { Text = text, Font = smallFont, BackColor = background, ForeColor = palette.Link };
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -306,15 +491,14 @@ internal sealed class ControlForm : Form
 
     private Control BuildLayout()
     {
-        var root = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 6, Padding = Ui.Pad(20, 18, 20, 12), Margin = Padding.Empty };
+        var root = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 5, Padding = Ui.Pad(12, 12, 12, 10), Margin = Padding.Empty };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Ui.S(ContentWidth)));
-        for (int row = 0; row < 6; row++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int row = 0; row < 5; row++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.Controls.Add(BuildHero(), 0, 0);
         root.Controls.Add(BuildSectionHeader(), 0, 1);
         root.Controls.Add(BuildNetworkCard(), 0, 2);
-        root.Controls.Add(BuildToggle(), 0, 3);
-        root.Controls.Add(BuildFooter(), 0, 4);
-        root.Controls.Add(BuildNotice(), 0, 5);
+        root.Controls.Add(BuildFooter(), 0, 3);
+        root.Controls.Add(BuildNotice(), 0, 4);
         return root;
     }
 
@@ -323,15 +507,16 @@ internal sealed class ControlForm : Form
         var grid = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 3, BackColor = palette.Card, Margin = Padding.Empty };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        mascot.Margin = new Padding(0, 0, Ui.S(16), 0);
+        mascot.Margin = new Padding(0, 0, Ui.S(12), 0);
         headline.Font = headlineFont;
         headline.ForeColor = palette.Text;
         subline.ForeColor = palette.Text;
+        subline.Font = smallFont;
         subline.Size = new Size(Ui.S(SublineWidth), Ui.S(SublineHeight));
-        subline.Margin = new Padding(0, Ui.S(4), 0, 0);
+        subline.Margin = new Padding(0, Ui.S(2), 0, 0);
         summary.Font = smallFont;
         summary.ForeColor = palette.Muted;
-        summary.Margin = new Padding(0, Ui.S(8), 0, 0);
+        summary.Margin = new Padding(0, Ui.S(2), 0, 0);
         grid.Controls.Add(mascot, 0, 0);
         grid.SetRowSpan(mascot, 3);
         grid.Controls.Add(headline, 1, 0);
@@ -343,75 +528,76 @@ internal sealed class ControlForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = Ui.Pad(16, 16, 16, 16),
+            Padding = Ui.Pad(12, 12, 12, 12),
             Margin = Padding.Empty
         };
         card.Controls.Add(grid);
         return card;
     }
 
+    // 제목과 추가 버튼을 한 줄에 둔다. 순서는 네트워크 줄의 숫자 배지가 보여 준다.
     private Control BuildSectionHeader()
     {
-        var panel = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Ui.Pad(6, 18, 0, 8) };
-        panel.Controls.Add(new Label { Text = "작업을 유지할 네트워크", AutoSize = true, Font = new Font(Ui.FontName, 10f, FontStyle.Bold), ForeColor = palette.Text, Margin = Padding.Empty });
-        panel.Controls.Add(new Label { Text = "최대 3개까지 등록하고, 1순위부터 차례로 연결합니다.", AutoSize = true, Font = smallFont, ForeColor = palette.Muted, Margin = new Padding(0, Ui.S(2), 0, 0) });
-        return panel;
+        var grid = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 1, Margin = Ui.Pad(4, 10, 0, 4) };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var title = new Label
+        {
+            Text = "유지할 네트워크 (최대 " + Networks.MaxCount + "개)",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Font = new Font(Ui.FontName, 10f, FontStyle.Bold),
+            ForeColor = palette.Text,
+            Margin = Padding.Empty
+        };
+        addButton.Anchor = AnchorStyles.Right;
+        grid.Controls.Add(title, 0, 0);
+        grid.Controls.Add(addButton, 1, 0);
+        return grid;
     }
 
     private Control BuildNetworkCard()
     {
         rowHost.BackColor = palette.Card;
         rowHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        addButton.AutoSize = false;
-        addButton.Dock = DockStyle.Top;
-        addButton.Height = Ui.S(46);
-
-        var content = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 2, BackColor = palette.Card, Margin = Padding.Empty };
-        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        content.Controls.Add(rowHost, 0, 0);
-        content.Controls.Add(addButton, 0, 1);
-
-        var card = new RoundedCard(palette.Card, palette.Background)
+        networkCard = new RoundedCard(palette.Card, palette.Background)
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = Ui.Pad(14, 2, 10, 2),
+            Padding = Ui.Pad(8, 4, 6, 4),
             Margin = Padding.Empty
         };
-        card.Controls.Add(content);
-        return card;
+        networkCard.Controls.Add(rowHost);
+        return networkCard;
     }
 
-    private Control BuildToggle()
-    {
-        toggleButton.AutoSize = false;
-        toggleButton.Dock = DockStyle.Top;
-        toggleButton.Height = Ui.S(50);
-        toggleButton.Font = new Font(Ui.FontName, 11f, FontStyle.Bold);
-        toggleButton.Margin = Ui.Pad(0, 14, 0, 0);
-        return toggleButton;
-    }
-
+    // 켜기/끄기 버튼을 자동 시작, 설정, 도움말과 한 줄에 둔다. 초록 버튼이라 주 버튼임은 그대로 눈에 띈다.
     private Control BuildFooter()
     {
-        var grid = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, RowCount = 1, Margin = Ui.Pad(6, 8, 0, 0) };
+        var grid = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 5, RowCount = 1, Margin = Ui.Pad(4, 10, 0, 0) };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         autoStartBox.ForeColor = palette.Text;
+        settingsButton.Anchor = AnchorStyles.None;
+        helpButton.Anchor = AnchorStyles.None;
+        toggleButton.Font = new Font(Ui.FontName, 10f, FontStyle.Bold);
+        toggleButton.Anchor = AnchorStyles.Right;
+        toggleButton.Margin = new Padding(Ui.S(6), 0, 0, 0);
         grid.Controls.Add(autoStartBox, 0, 0);
         grid.Controls.Add(settingsButton, 2, 0);
         grid.Controls.Add(helpButton, 3, 0);
+        grid.Controls.Add(toggleButton, 4, 0);
         return grid;
     }
 
     private Control BuildNotice()
     {
         notice.ForeColor = palette.Bad;
+        notice.Font = smallFont;
         notice.MaximumSize = new Size(Ui.S(ContentWidth), 0);
-        notice.Margin = Ui.Pad(6, 6, 0, 0);
+        notice.Margin = Ui.Pad(4, 4, 0, 0);
         return notice;
     }
 
@@ -423,7 +609,7 @@ internal sealed class ControlForm : Form
             ShowNotice(null);
         }
         catch (Exception error) { ShowNotice(error.Message); }
-        RefreshStatus();
+        RefreshStatus(false);
     }
 
     private void ShowNotice(string message)
@@ -441,27 +627,31 @@ internal sealed class ControlForm : Form
     private void OpenAddNetwork()
     {
         string[] current = Networks.Load();
-        using (var dialog = new AddNetworkForm(palette, Icon, current))
-        {
-            dialog.ShowDialog(this);
-            if (dialog.ChosenName != null) SaveNetworks(current.Concat(new[] { dialog.ChosenName }));
-        }
+        AddNetworkForm dialog = GetAddDialog(current);
+        dialog.Reset(current);
+        ShowOver(dialog, this);
+        if (dialog.ChosenName != null) SaveNetworks(current.Concat(new[] { dialog.ChosenName }));
     }
 
     private void OpenHelp()
     {
-        using (var dialog = new HelpForm(palette, Icon)) dialog.ShowDialog(this);
+        ShowOver(GetHelp(), this);
     }
 
+    // 설정 창 안에서도 열리므로 그때는 설정 창 위에 띄운다.
     private void OpenLog()
     {
-        using (var dialog = new LogForm(palette, Icon)) dialog.ShowDialog(this);
+        Form owner = settingsDialog != null && settingsDialog.Visible ? (Form)settingsDialog : this;
+        ShowOver(GetLog(), owner);
     }
 
     private void OpenSettings()
     {
-        using (var dialog = new SettingsForm(palette, Icon, OpenLog)) dialog.ShowDialog(this);
-        RefreshStatus();
+        SettingsForm dialog = GetSettings();
+        dialog.Reset();
+        ShowOver(dialog, this);
+        RefreshStatus(false);
+        NotifyStateChanged();
     }
 
     private void LoadAutoStart()
@@ -502,22 +692,38 @@ internal sealed class ControlForm : Form
             ShowNotice(null);
         }
         catch (IOException error) { ShowNotice("네트워크 목록을 저장하지 못했습니다: " + error.Message); }
-        RefreshStatus();
+        RefreshStatus(false);
+        NotifyStateChanged();
     }
 
     // 일시적인 읽기 실패로 창이 오류를 띄우지 않게 다음 갱신에 맡긴다.
     private void RefreshStatus()
     {
-        try { RefreshStatusNow(); }
+        RefreshStatus(true);
+    }
+
+    // 트레이 안에서 열렸으면 바꾼 내용을 감시와 트레이 아이콘에 바로 알린다. 안 알리면 최대 5초 늦게 반영된다.
+    public Action StateChanged { get; set; }
+
+    private void NotifyStateChanged()
+    {
+        if (StateChanged != null) StateChanged();
+    }
+
+    private void RefreshStatus(bool readWifi)
+    {
+        try { RefreshStatusNow(readWifi); }
         catch (InvalidOperationException) { }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
 
-    private void RefreshStatusNow()
+    // readWifi: 주변 와이파이를 다시 읽는다(0.1초쯤). 버튼을 눌렀을 때는 주변이 바뀌지 않으니 바로 전 목록을 써서 바로 반응한다.
+    private void RefreshStatusNow(bool readWifi)
     {
         string[] selected = Networks.Load();
-        VisibleNetwork[] visible = ReadVisible();
+        if (readWifi) lastVisible = ReadVisible();
+        VisibleNetwork[] visible = lastVisible;
         RefreshHero(selected, visible);
         RefreshToggle();
         RefreshRows(selected, visible);
@@ -566,10 +772,11 @@ internal sealed class ControlForm : Form
         for (int i = 0; i < selected.Length; i++)
         {
             VisibleNetwork network = visible.FirstOrDefault(item => item.Name == selected[i]);
-            bool hasRowBelow = i < selected.Length - 1 || canAddMore;
-            rows[i].Bind(selected[i], i, selected.Length, network, hasRowBelow);
+            rows[i].Bind(selected[i], i, selected.Length, network, i < selected.Length - 1);
         }
         addButton.Visible = canAddMore;
+        // 비어 있으면 카드를 숨긴다. 위 카드의 안내 문구가 추가를 알려 준다.
+        networkCard.Visible = selected.Length > 0;
     }
 
     private void AddRow()
@@ -599,7 +806,7 @@ internal sealed class ControlForm : Form
 internal static class ControlProgram
 {
     internal const string WindowTitle = "Tether";
-    private const string MutexName = @"Local\Tether";
+    internal const string MutexName = @"Local\Tether";
     private const int ShowRestore = 9;
 
     [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
@@ -607,20 +814,33 @@ internal static class ControlProgram
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
 
     // 이미 열려 있으면 새 창 대신 기존 창을 맨 앞으로 가져온다.
-    private static void BringExistingToFront()
+    private static bool BringExistingToFront()
     {
+        bool found = false;
         using (Process current = Process.GetCurrentProcess())
         {
-            foreach (Process other in Process.GetProcessesByName(current.ProcessName))
+            string name = Path.GetFileNameWithoutExtension(TrayContext.ControlFileName);
+            foreach (Process other in Process.GetProcessesByName(name))
             {
                 using (other)
                 {
-                    if (other.Id == current.Id || other.MainWindowHandle == IntPtr.Zero) continue;
+                    if (other.Id == current.Id || other.SessionId != current.SessionId || other.MainWindowHandle == IntPtr.Zero) continue;
                     ShowWindow(other.MainWindowHandle, ShowRestore);
                     SetForegroundWindow(other.MainWindowHandle);
+                    found = true;
                 }
             }
         }
+        return found;
+    }
+
+    // Tether.exe로 따로 연 창이 있으면 트레이 쪽 창 대신 그 창을 보여 준다. 창이 두 개 뜨지 않게 한다.
+    internal static bool BringStandaloneToFront()
+    {
+        System.Threading.Mutex mutex;
+        if (!System.Threading.Mutex.TryOpenExisting(MutexName, out mutex)) return false;
+        mutex.Dispose();
+        return BringExistingToFront();
     }
 
     [STAThread]
@@ -641,6 +861,7 @@ internal static class ControlProgram
                 BringExistingToFront();
                 return;
             }
+            if (Watcher.TryShowInService()) return;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new ControlForm());
